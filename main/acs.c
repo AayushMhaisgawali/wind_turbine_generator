@@ -124,7 +124,7 @@ void acs_read_telemetry(float *current_amps, float *voltage_mv, float *avg_raw_a
     set_ads1115_to_A0_continuous();
     
     double sum_raw_adc = 0;
-    int num_samples = 10; 
+    int num_samples = 10; // Hardware averaging restored for 1-Second Pacing
     int successful_samples = 0;
 
     for (int s = 0; s < num_samples; s++) {

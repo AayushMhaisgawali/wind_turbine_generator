@@ -1,56 +1,61 @@
 #include "rpm.h"
 #include <stdio.h>
+#include <stdbool.h>
 #include "driver/gpio.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
-#define HALL_GPIO_PIN        GPIO_NUM_18 
+#define HALL_GPIO_PIN        GPIO_NUM_18
 #define MAGNETS_PER_REV      1
-#define SAMPLE_INTERVAL_MS   1000 
-// Minimum 3ms gap between pulses to filter EMI false triggers (supports up to 20,000 RPM)
-#define MIN_PULSE_GAP_US     3000 
+#define SAMPLE_WINDOW_US     1000000
+#define STABLE_STATE_US      10000
 
 static const char *TAG = "RPM_DRIVER";
-
-// Thread-safe isolation registers
-static volatile uint32_t pulse_count = 0;
-static volatile int64_t last_pulse_time_us = 0;
-static uint32_t filtered_pulses = 0;
-static float calculated_rpm = 0.0f;
-
 static portMUX_TYPE rpm_spinlock = portMUX_INITIALIZER_UNLOCKED;
+static uint32_t latest_pulses = 0;
+static float latest_rpm = 0.0f;
 
-static void IRAM_ATTR hall_isr_handler(void *arg) {
-    int64_t now_us = esp_timer_get_time();
-    if ((now_us - last_pulse_time_us) >= MIN_PULSE_GAP_US) {
-        last_pulse_time_us = now_us;
-        portENTER_CRITICAL_ISR(&rpm_spinlock);
-        pulse_count++;
-        portEXIT_CRITICAL_ISR(&rpm_spinlock);
+static uint32_t rpm_count_stable_pulses(void) {
+    uint32_t captured_pulses = 0;
+    int last_level = gpio_get_level(HALL_GPIO_PIN);
+    int64_t state_start_us = esp_timer_get_time();
+    int64_t window_start_us = state_start_us;
+    bool armed_for_low = (last_level == 1);
+
+    while ((esp_timer_get_time() - window_start_us) < SAMPLE_WINDOW_US) {
+        int64_t now_us = esp_timer_get_time();
+        int level = gpio_get_level(HALL_GPIO_PIN);
+
+        if (level != last_level) {
+            last_level = level;
+            state_start_us = now_us;
+        }
+
+        if (level == 1 && (now_us - state_start_us) >= STABLE_STATE_US) {
+            armed_for_low = true;
+        }
+
+        if (level == 0 && armed_for_low && (now_us - state_start_us) >= STABLE_STATE_US) {
+            captured_pulses++;
+            armed_for_low = false;
+        }
+
+        vTaskDelay(1);
     }
+
+    return captured_pulses;
 }
 
-static void rpm_calculation_task(void *pvParameters) {
-    TickType_t last_wake_time = xTaskGetTickCount();
-    const TickType_t interval_ticks = pdMS_TO_TICKS(SAMPLE_INTERVAL_MS);
-
+static void rpm_measurement_task(void *pvParameters) {
     while (1) {
-        vTaskDelayUntil(&last_wake_time, interval_ticks);
+        uint32_t captured_pulses = rpm_count_stable_pulses();
+        float calculated_rpm = (captured_pulses * 60.0f) / MAGNETS_PER_REV;
 
-        // Atomic capture and shift buffer
         portENTER_CRITICAL(&rpm_spinlock);
-        uint32_t captured_pulses = pulse_count;
-        pulse_count = 0;
-        portEXIT_CRITICAL(&rpm_spinlock);
-
-        float rpm_value = ((float)captured_pulses * 60.0f) / MAGNETS_PER_REV;
-
-        // Save safely into global module memory
-        portENTER_CRITICAL(&rpm_spinlock);
-        filtered_pulses = captured_pulses;
-        calculated_rpm = rpm_value;
+        latest_pulses = captured_pulses;
+        latest_rpm = calculated_rpm;
         portEXIT_CRITICAL(&rpm_spinlock);
     }
 }
@@ -59,26 +64,28 @@ void rpm_init(void) {
     gpio_config_t io_conf = {
         .pin_bit_mask = (1ULL << HALL_GPIO_PIN),
         .mode = GPIO_MODE_INPUT,
-        .pull_up_en = GPIO_PULLUP_ENABLE,   
+        .pull_up_en = GPIO_PULLUP_ENABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_NEGEDGE    
+        .intr_type = GPIO_INTR_DISABLE
     };
     gpio_config(&io_conf);
 
-    esp_err_t err = gpio_install_isr_service(0);
-    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-        ESP_LOGE(TAG, "Failed to initialize ISR service framework.");
-    }
+    xTaskCreate(rpm_measurement_task, "rpm_task", 3072, NULL, 5, NULL);
 
-    gpio_isr_handler_add(HALL_GPIO_PIN, hall_isr_handler, NULL);
-
-    xTaskCreate(rpm_calculation_task, "rpm_calc_thread", 3072, NULL, 5, NULL);
-    ESP_LOGI(TAG, "Tachometer subsystem configured on GPIO 18 successfully.");
+    ESP_LOGI(TAG, "Hall sensor RPM measurement configured on GPIO %d with stable-state filtering.", HALL_GPIO_PIN);
 }
 
 void rpm_get_metrics(uint32_t *pulses, float *rpm) {
     portENTER_CRITICAL(&rpm_spinlock);
-    *pulses = filtered_pulses;
-    *rpm = calculated_rpm;
+    uint32_t captured_pulses = latest_pulses;
+    float captured_rpm = latest_rpm;
     portEXIT_CRITICAL(&rpm_spinlock);
+
+    if (pulses != NULL) {
+        *pulses = captured_pulses;
+    }
+
+    if (rpm != NULL) {
+        *rpm = captured_rpm;
+    }
 }

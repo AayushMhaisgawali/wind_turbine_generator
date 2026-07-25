@@ -4,14 +4,13 @@
 #include <stdint.h>
 
 /**
- * @brief Initializes GPIO 18, attaches the low-latency negative edge ISR handler,
- * and launches the atomic tracking thread on Core 1.
+ * @brief Initializes the Hall sensor GPIO input.
  */
 void rpm_init(void);
 
 /**
- * @brief Thread-safe ingestion function to pull the latest computed RPM numbers.
- * @param[out] pulses Number of negative-edge pulses counted in the last 1-second frame.
+ * @brief Measures one 1-second Hall pulse frame using stable LOW-state detection.
+ * @param[out] pulses Number of stable Hall pulses counted in the 1-second frame.
  * @param[out] rpm Calculated revolutions per minute.
  */
 void rpm_get_metrics(uint32_t *pulses, float *rpm);
